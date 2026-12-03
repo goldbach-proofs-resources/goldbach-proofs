@@ -7,7 +7,7 @@
   between `ψ` and `θ` being taken from `Mathlib.NumberTheory.Chebyshev`.
 -/
 
-import Mathlib
+import Mathlib.NumberTheory.Chebyshev
 import Numerics.PsiBethe
 
 open Numerics
