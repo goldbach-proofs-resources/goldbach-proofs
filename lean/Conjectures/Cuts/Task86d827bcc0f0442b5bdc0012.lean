@@ -1,16 +1,16 @@
+import Mathlib.NumberTheory.Chebyshev
+import Lib.Numerics.PsiBethe
+
 /-
   Bounds for `x - θ(x)` on `[10^12, 10^19]`:
   `0 ≤ x - θ(x) ≤ 2√x`.
 
-  The only external input is the frozen numeric Chebyshev psi error bound
+  The only outside input is the frozen numeric Chebyshev psi error bound
   `psi_error_bound_094`, the prime-power (`Costa–Pereira`) relations
   between `ψ` and `θ` being taken from `Mathlib.NumberTheory.Chebyshev`.
 -/
 
-import Mathlib.NumberTheory.Chebyshev
-import Numerics.PsiBethe
-
-open Numerics
+open Lib.Numerics
 
 
 namespace ThetaBound
