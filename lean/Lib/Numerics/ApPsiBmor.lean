@@ -1,5 +1,5 @@
 /-
-  Numerics.ApPsiBmor -- trusted BMOBR input for the arithmetic-progression
+  Lib.Numerics.ApPsiBmor -- trusted BMOBR input for the arithmetic-progression
   prime-distribution family (the pool's psi(x;q,a) cut tasks).
 
   Trusted input (the ONLY axiom declared in this module):
@@ -14,14 +14,14 @@
 
   The Nat<->Real bridge psiAP_nat below is PROVED, not axiomatised. Each
   trusted entry lives in its own module, so this BMOBR entry stays separate
-  from the Buethe psi-error entry (Numerics.PsiBethe).
+  from the Buethe psi-error entry (Lib.Numerics.PsiBethe).
 -/
 import Mathlib.NumberTheory.Chebyshev
 import Mathlib.Tactic
 
 open scoped BigOperators
 
-namespace Numerics
+namespace Lib.Numerics
 
 /-- `psi(x;q,a) = sum_{n <= x, n = a (mod q)} Lambda(n)`, as a function of the
 real variable `x` (paper's vocabulary, eq. (1.5) of BMOBR). -/
@@ -46,4 +46,4 @@ theorem psiAP_nat (q a n : ℕ) :
   simp only [psiAP, Nat.floor_natCast]
   rw [Finset.sum_filter]
 
-end Numerics
+end Lib.Numerics
