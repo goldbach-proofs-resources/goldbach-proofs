@@ -168,6 +168,91 @@ class DegenerateCutTest(unittest.TestCase):
         self.assertEqual(findings[0]["child_ids"], [task_audit.task_id("goldbach", PARENT)])
 
 
+class PremiseTest(unittest.TestCase):
+    target = "∀ (q n : ℕ), 3 ≤ q → 8000000000 ≤ n → n ≤ Nat.totient q"
+    variant = "∀ (q m : ℕ), 3≤q → 8000000000 ≤ m → m ≤ q.totient"
+
+    def catalogue(self, statements):
+        repo = scratch_directory(self)
+        (repo / "research").mkdir()
+        gaps = [{"id": name, "statement": statement, "module": f"Conjectures.Goldbach.{name}",
+                 "file": f"lean/Conjectures/Goldbach/{name}.lean"}
+                for name, statement in statements.items()]
+        gaps[-1]["depends_on"] = ["Input"]
+        (repo / "research" / "gaps.json").write_text(json.dumps({"gaps": gaps}), encoding="utf-8")
+        return repo
+
+    def test_shared_input_and_declared_dependency_are_independent(self):
+        repo = self.catalogue({"Input": self.target, "A": f"({self.target}) → True",
+                               "B": f"({self.variant}) → True", "Declared": "True"})
+        report = task_audit.premise_report(repo, "goldbach")
+        self.assertEqual(report["tasks"], 4)
+        item, = report["inputs"]
+        self.assertEqual(item["declared_consumers"], ["Declared"])
+        self.assertFalse(item["module_present"])
+        self.assertEqual([c["id"] for c in item["candidates"]], ["A", "B"])
+        self.assertTrue(all(c["source"] is None for c in item["candidates"]))
+        self.assertIn(self.variant, task_audit.lean_checks(report))
+
+    def test_different_bound_and_nonleading_occurrences_do_not_match(self):
+        altered = self.variant.replace("8000000000", "3000000000000")
+        repo = self.catalogue({"Input": self.target, "Other": f"({altered}) → True",
+                               "Later": f"(True) → ({self.target}) → True",
+                               "Inner": f"∀ a, ({self.target}) → True",
+                               "Conclusion": f"False → ({self.target})"})
+        result = task_audit.premise_report(repo, "goldbach", "Input")
+        self.assertEqual(result["inputs"][0]["candidates"], [])
+        self.assertNotEqual(task_audit.premise_key("f x"), task_audit.premise_key("fx"))
+        with self.assertRaisesRegex(SystemExit, "Unknown"):
+            task_audit.premise_report(repo, "goldbach", "Missing")
+
+    def test_other_desk_keeps_local_module_presence_distinct_from_uses(self):
+        repo = self.catalogue({"Input": self.target, "Use": f"({self.target}) → True"})
+        path = repo / "research" / "gaps.json"
+        (repo / "research" / "problems.json").write_text(
+            json.dumps({"test": json.loads(path.read_text(encoding="utf-8"))}), encoding="utf-8")
+        module = repo / "lean/Conjectures/Goldbach/Input.lean"
+        module.parent.mkdir(parents=True)
+        module.touch()
+        report = task_audit.premise_report(repo, "test", "Input")
+        item, = report["inputs"]
+        self.assertTrue(item["module_present"])
+        self.assertEqual(item["declared_consumers"], ["Use"])
+        self.assertIsNone(item["candidates"][0]["source"])
+
+    def test_cli_uses_registered_name_and_checks_divergent_source(self):
+        repo = self.catalogue({"Input": self.target, "Use": f"({self.target}) → True"})
+        src = repo / "lean/Conjectures/Goldbach/Use.lean"
+        src.parent.mkdir(parents=True)
+        src.write_text("theorem helper : True := by trivial\n"
+                       f"/-\ntheorem Conjectures.Goldbach.Use : ({self.target}) → True\n-/\n"
+                       "theorem Conjectures.Goldbach.Use : (False) → True := by simp\n",
+                       encoding="utf-8")
+        out, lean = repo / "audit.json", repo / "Checks.lean"
+        arguments = ["task_audit.py", "--repo", str(repo), "premises", "--input", "Input",
+                     "--json", str(out), "--lean", str(lean)]
+        with unittest.mock.patch.object(sys, "argv", arguments):
+            self.assertEqual(task_audit.main(), 0)
+        item, = json.loads(out.read_text(encoding="utf-8"))["inputs"]
+        candidate, = item["candidates"]
+        self.assertEqual(candidate["source"], {"line": 5, "statement": "False",
+                                               "matches_catalogue": False})
+        self.assertIn("= (False) := rfl", lean.read_text(encoding="utf-8"))
+
+    def test_bmor_smoke(self):
+        """Exercise the checked-in registry, including a real near miss."""
+        report = task_audit.premise_report(ROOT, "goldbach", "L-goldbach-fixed-ap-bmor-psi")
+        item, = report["inputs"]
+        uses = {c["id"]: c for c in item["candidates"]}
+        self.assertNotIn("L-goldbach-finite-major-phase-bmor-tail-cutoff", uses)
+        for name in ("finite-collar-signed-budget", "finite-major-bmor-conditional-energy",
+                     "finite-major-phase-bmor-three-ranges", "finite-phase-bmor-tail-cost",
+                     "fixed-ap-bmor-reduction"):
+            candidate = uses[f"L-goldbach-{name}"]
+            if (ROOT / candidate["file"]).is_file():
+                self.assertTrue(candidate["source"]["matches_catalogue"])
+
+
 class CliTest(unittest.TestCase):
     def test_statements_writes_json_and_reports_coverage(self):
         fixture = Fixture(self)
