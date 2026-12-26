@@ -21,6 +21,21 @@ Usage
     python tools/task_audit.py statements --ids ids.txt --stats
     python tools/task_audit.py duplicates --json duplicates.json
     python tools/task_audit.py duplicates --problem square-packing
+    python tools/task_audit.py premises
+    python tools/task_audit.py premises --input L-goldbach-fixed-ap-bmor-psi --json audit.json
+
+The premises report looks for frozen statements in the leading (P) → Q of
+other named tasks. It counts each consumer once, including conditional results
+with existing proof files. Use --input to inspect one task, or omit it to
+discover inputs shared by at least two consumers. File presence refers only to
+the local checkout. A missing module can also reflect a sparse checkout.
+The report neither determines proof status nor changes the dependency graph.
+
+For a trusted checkout, add --lean Check.lean to emit equality checks
+on the original propositions. Inspect the file before running it with the pinned
+toolchain (from lean/, run lake env lean ../Check.lean). These examples
+check type agreement in Mathlib's context. They do not prove either proposition
+or compile the consumers. The audit itself never runs Lean or contacts the desk.
 
 ``--ids`` accepts the JSON document printed by ``tools/goldbach.py tasks`` or a
 plain text file with one id per line.  Exit code is 1 when ``duplicates`` finds
@@ -398,12 +413,165 @@ def analyze_cuts(repo: Path, problem: str = DEFAULT_PROBLEM):
 
 
 # --------------------------------------------------------------------------- #
+# Reverse lookup of explicit inputs in named tasks
+# --------------------------------------------------------------------------- #
+
+
+def first_premise(statement):
+    """Only accept a leading (P) → Q. In particular, do not split inside ∀ or let."""
+    statement = statement.lstrip()
+    if not statement.startswith("("):
+        return None
+    depth = 0
+    for i, char in enumerate(statement):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                suffix = statement[i + 1:].lstrip()
+                if not suffix.startswith("→") or not suffix[1:].strip():
+                    return None
+                premise = statement[1:i].strip()
+                if premise and not any(mark in premise for mark in ('"', '--', '/-')):
+                    return premise
+                return None
+    return None
+
+
+def premise_key(statement):
+    """Candidate key only. Keep token boundaries and every numeral.
+
+    For a single leading group of natural numbers, tolerate different names
+    and the two spellings of Nat.totient used by the catalogue. These lexical
+    substitutions do not resolve scopes, overloaded notation or shadowing.
+    """
+    text = _strip_outer(statement)
+    names = {}
+    group = re.match(r"∀\s*\(\s*([a-zA-Z]\w*(?:\s+[a-zA-Z]\w*)*)\s*:\s*ℕ\s*\)\s*,", text)
+    if group:
+        names = {name: i for i, name in enumerate(group[1].split())}
+        text = re.sub(r"\b(\w+)\.totient\b",
+                      lambda m: "Nat.totient " + m[1] if m[1] in names else m[0], text)
+    return tuple(names.get(t, t) for t in re.findall(r"[\w'!?]+|\S", text))
+
+
+def local_module(repo, task):
+    """Restrict file lookups to the named module inside this checkout."""
+    module = task["module"]
+    if not re.fullmatch(r"Conjectures\.\w+\.\w+", module):
+        return None
+    path = repo / "lean" / (module.replace(".", "/") + ".lean")
+    if (path.relative_to(repo).as_posix() == task["file"] and path.is_file()
+            and path.resolve().is_relative_to(repo.resolve())):
+        return path
+    return None
+
+
+def source_premise(repo, task):
+    """Locate the registered declaration, skipping helper theorems in the file."""
+    path = local_module(repo, task)
+    if path is None:
+        return None
+    text = path.read_text(encoding="utf-8")
+    pattern = r"^theorem\s+" + re.escape(task["module"]) + r"\s*:\s*"
+    for header in re.finditer(pattern, text, re.MULTILINE):
+        # Avoid attributing a declaration quoted in a block comment.
+        before = text[:header.start()]
+        if before.count("/-") != before.count("-/"):
+            continue
+        premise = first_premise(text[header.end():])
+        if premise:
+            return {"line": before.count("\n") + 1, "statement": premise}
+    return None
+
+
+def premise_report(repo, problem, target=None):
+    """Keep declared prerequisites separate from candidates in frozen types."""
+    if __package__:
+        from .check_task_status import load_registry
+    else:
+        from check_task_status import load_registry
+
+    try:
+        tasks = load_registry(repo, problem)
+    except KeyError as exc:
+        raise SystemExit(f"Missing desk or catalogue field: {exc}") from None
+    if target is not None and target not in tasks:
+        raise SystemExit(f"Unknown {problem} input: {target}")
+    by_premise = {}
+    declared = {}
+    for ident, task in sorted(tasks.items()):
+        for dep in task.get("depends_on", []):
+            declared.setdefault(dep, []).append(ident)
+        premise = first_premise(task["statement"])
+        if premise:
+            by_premise.setdefault(premise_key(premise), []).append((ident, premise))
+
+    inputs = []
+    for ident in [target] if target is not None else sorted(tasks):
+        statement = tasks[ident]["statement"]
+        candidates = [(key, p) for key, p in by_premise.get(premise_key(statement), [])
+                      if key != ident]
+        if target is None and len(candidates) < 2:
+            continue
+        found = []
+        for key, premise in candidates:
+            task = tasks[key]
+            source = source_premise(repo, task)
+            if source:
+                source["matches_catalogue"] = premise_key(source["statement"]) == premise_key(premise)
+            found.append({"id": key, "file": task["file"], "module": task["module"],
+                          "premise": premise, "source": source})
+        inputs.append({"id": ident, "statement": statement, "file": tasks[ident]["file"],
+                       "module_present": local_module(repo, tasks[ident]) is not None,
+                       "declared_consumers": declared.get(ident, []), "candidates": found})
+    inputs.sort(key=lambda item: (item["module_present"], -len(item["candidates"])))
+    return {"problem": problem, "tasks": len(tasks), "inputs": inputs}
+
+
+def lean_checks(report):
+    """Require rfl on the original strings, including any extracted source variant."""
+    lines = ["import Mathlib", ""]
+    for item in report["inputs"]:
+        for use in item["candidates"]:
+            lines.append(f"-- {item['id']} in {use['id']}")
+            premises = [use["premise"]]
+            if use["source"] and use["source"]["statement"] != use["premise"]:
+                premises.append(use["source"]["statement"])
+            for premise in premises:
+                lines.append(f"example : ({item['statement']}) = ({premise}) := rfl\n")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
 # driver
 # --------------------------------------------------------------------------- #
 
 
 def run(args):
     repo = Path(args.repo).resolve()
+    if args.action == "premises":
+        report = premise_report(repo, args.problem, args.input)
+        print(f"{report['tasks']} named tasks. First-premise candidates only, status unknown.")
+        for item in report["inputs"]:
+            status = "present" if item["module_present"] else "absent"
+            print(f"{item['id']} (local module {status}): {len(item['declared_consumers'])} via depends_on, "
+                  f"{len(item['candidates'])} in frozen statements")
+            for use in item["candidates"]:
+                source = use["source"]
+                suffix = " (no source match)"
+                if source:
+                    suffix = f":{source['line']}" + ("" if source["matches_catalogue"] else " (differs)")
+                print(f"  {use['id']} {use['file']}{suffix}")
+        if args.json:
+            Path(args.json).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+                                       encoding="utf-8")
+        if args.lean:
+            if not any(item["candidates"] for item in report["inputs"]):
+                raise SystemExit("No candidates to check.")
+            Path(args.lean).write_text(lean_checks(report), encoding="utf-8")
+        return 0
     if args.action == "statements":
         index = build_index(repo, args.problem)
         ids = _read_ids(Path(args.ids))
@@ -452,10 +620,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repo", default=str(DEFAULT_REPO),
-                        help="checkout root holding lean/Conjectures/Cuts (default: repo root)")
+                        help="checkout root (default: repo root)")
     parser.add_argument("--problem", default=DEFAULT_PROBLEM,
-                        help="desk slug used in the id hash (default: goldbach)")
+                        help="desk slug for the catalogue or id hash (default: goldbach)")
     actions = parser.add_subparsers(dest="action", required=True)
+    premises = actions.add_parser("premises", help="find shared leading hypotheses in frozen tasks")
+    premises.add_argument("--input", help="look up a single named task, even if it has no consumers")
+    premises.add_argument("--json", help="write candidates, source locations and declared edges")
+    premises.add_argument("--lean", help="emit optional rfl checks from trusted local statements")
     statements = actions.add_parser("statements", help="recover frozen statements for task ids")
     statements.add_argument("--ids", required=True,
                             help="desk tasks JSON or a file with one task id per line")
